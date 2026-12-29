@@ -27,6 +27,10 @@ namespace RmsErp.Api.Models.Tracker
         public string? SupervisorCliente { get; set; }
         public DateTime? FechaRespuestaCliente { get; set; } // Para calcular SLA 24h
 
+        /// <summary>Director de Proyectos a cargo. Se mantiene aunque cambie el responsable.</summary>
+        public Guid? DirectorId { get; set; }
+
+        /// <summary>Quien gestiona el proyecto en el día a día (coordinador, supervisor o asistente).</summary>
         public Guid? ResponsableId { get; set; }
 
         public string Estado { get; set; } = "Pendiente";
@@ -95,6 +99,9 @@ namespace RmsErp.Api.Models.Tracker
         // --- Relaciones de Navegación ---
         [ForeignKey("ClienteId")]
         public Clientes.Cliente? Cliente { get; set; }
+
+        [ForeignKey("DirectorId")]
+        public Usuario? Director { get; set; }
 
         [ForeignKey("ResponsableId")]
         public Usuario? Responsable { get; set; }

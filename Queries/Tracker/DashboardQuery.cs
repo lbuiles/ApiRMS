@@ -84,11 +84,11 @@ namespace RmsErp.Api.Queries.Tracker
 
             // 3. Cuellos de Botella (Lo que está esperando firmas)
             var reqPendientes = await context.ProyectoRequisiciones
-                .Where(r => verTodos || (r.Proyecto != null && r.Proyecto.ResponsableId == uid))
+                .Where(r => verTodos || (r.Proyecto != null && (r.Proyecto.ResponsableId == uid || r.Proyecto.DirectorId == uid)))
                 .CountAsync(r => r.Estado == "Por Aprobar Supervisor" || r.Estado == "Por Aprobar Gerencia");
             
             var antPendientes = await context.ProyectoAnticipos
-                .Where(a => verTodos || (a.Proyecto != null && a.Proyecto.ResponsableId == uid))
+                .Where(a => verTodos || (a.Proyecto != null && (a.Proyecto.ResponsableId == uid || a.Proyecto.DirectorId == uid)))
                 .CountAsync(a => a.Estado == "SOLICITADO" || a.Estado == "Por Aprobar");
 
             return new DashboardResumen(

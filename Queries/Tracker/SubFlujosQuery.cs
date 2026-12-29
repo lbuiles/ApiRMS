@@ -29,7 +29,7 @@ namespace RmsErp.Api.Queries.Tracker
              */
             // Seguridad: solo registros de proyectos visibles para el usuario
             var (uid, verTodos) = ProyectoAcceso.Contexto(http);
-            return context.ProyectoRequisiciones.Where(x => verTodos || (x.Proyecto != null && x.Proyecto.ResponsableId == uid));
+            return context.ProyectoRequisiciones.Where(x => verTodos || (x.Proyecto != null && (x.Proyecto.ResponsableId == uid || x.Proyecto.DirectorId == uid)));
         }
 
         // ==========================================
@@ -43,7 +43,7 @@ namespace RmsErp.Api.Queries.Tracker
         {
             // Seguridad: solo registros de proyectos visibles para el usuario
             var (uid, verTodos) = ProyectoAcceso.Contexto(http);
-            return context.ProyectoOrdenesTrabajo.Where(x => verTodos || (x.Proyecto != null && x.Proyecto.ResponsableId == uid));
+            return context.ProyectoOrdenesTrabajo.Where(x => verTodos || (x.Proyecto != null && (x.Proyecto.ResponsableId == uid || x.Proyecto.DirectorId == uid)));
         }
 
         // ==========================================
@@ -57,7 +57,7 @@ namespace RmsErp.Api.Queries.Tracker
         {
             // Seguridad: solo registros de proyectos visibles para el usuario
             var (uid, verTodos) = ProyectoAcceso.Contexto(http);
-            return context.ProyectoAnticipos.Where(x => verTodos || (x.Proyecto != null && x.Proyecto.ResponsableId == uid));
+            return context.ProyectoAnticipos.Where(x => verTodos || (x.Proyecto != null && (x.Proyecto.ResponsableId == uid || x.Proyecto.DirectorId == uid)));
         }
 
         // ==========================================
@@ -71,7 +71,7 @@ namespace RmsErp.Api.Queries.Tracker
         {
             // Seguridad: solo registros de proyectos visibles para el usuario
             var (uid, verTodos) = ProyectoAcceso.Contexto(http);
-            return context.ProyectoCortesFacturacion.Where(x => verTodos || (x.Proyecto != null && x.Proyecto.ResponsableId == uid));
+            return context.ProyectoCortesFacturacion.Where(x => verTodos || (x.Proyecto != null && (x.Proyecto.ResponsableId == uid || x.Proyecto.DirectorId == uid)));
         }
     }
 }
