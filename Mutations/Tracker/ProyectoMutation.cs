@@ -22,7 +22,8 @@ namespace RmsErp.Api.Mutations.Tracker
         Guid? ResponsableId,
         decimal ValorOC,
         DateTime? FechaAsignacion,
-        DateTime? FechaRespuestaCliente
+        DateTime? FechaRespuestaCliente,
+        Guid? DirectorId = null
     );
 
     public record ProyectoUpdateInput(
@@ -58,7 +59,13 @@ namespace RmsErp.Api.Mutations.Tracker
         decimal ValorFacturado,
         decimal CostoRealTotal,
 
-        string? EstadoForzado
+        string? EstadoForzado,
+
+        // Opcional: si el front no lo envía (versión anterior en caché), el director no se toca
+        Optional<Guid?> DirectorId,
+
+        // true = Finalizado Total, false = reabrir. Si no se envía, el proyecto queda como estaba
+        Optional<bool?> Cerrar
     );
 
     public record AlertaGerenciaResultado(int Notificados, bool CorreoEnviado);
@@ -79,15 +86,55 @@ namespace RmsErp.Api.Mutations.Tracker
         public const string TipoBitacora = "proy_bitacora";
         public const string TipoAlerta   = "proy_alerta";
 
-        /// <summary>Avisa al nuevo responsable, salvo que se haya asignado a sí mismo.</summary>
-        private static async Task NotificarAsignacionAsync(Proyecto proyecto, Guid actorId, NotificacionHelperService notificaciones)
+        /// <summary>Avisa al nuevo director y al nuevo responsable, salvo que se hayan asignado a sí mismos.</summary>
+        private static async Task NotificarAsignacionAsync(Proyecto proyecto, Guid actorId, NotificacionHelperService notificaciones,
+            bool avisarDirector = true, bool avisarResponsable = true)
         {
-            if (!proyecto.ResponsableId.HasValue || proyecto.ResponsableId == actorId) return;
-            await notificaciones.CrearSinRepetirAsync(
-                new[] { proyecto.ResponsableId.Value }, TipoAsignado,
-                $"Te asignaron como responsable del proyecto {proyecto.Codigo} — {proyecto.Nombre}.",
-                proyecto.Id, TimeSpan.FromMinutes(1));
+            async Task Avisar(Guid? usuarioId, string rol)
+            {
+                if (!usuarioId.HasValue || usuarioId == actorId) return;
+                await notificaciones.CrearSinRepetirAsync(
+                    new[] { usuarioId.Value }, TipoAsignado,
+                    $"Te asignaron como {rol} del proyecto {proyecto.Codigo} — {proyecto.Nombre}.",
+                    proyecto.Id, TimeSpan.FromMinutes(1));
+            }
+
+            if (avisarDirector) await Avisar(proyecto.DirectorId, "director");
+            // Si es la misma persona recibe un solo aviso
+            if (avisarResponsable && !(avisarDirector && proyecto.ResponsableId == proyecto.DirectorId))
+                await Avisar(proyecto.ResponsableId, "responsable");
         }
+
+        /// <summary>Director y responsable del proyecto, sin repetir y sin quien hizo el cambio.</summary>
+        private static Guid[] Equipo(Proyecto proyecto, Guid actorId) =>
+            new[] { proyecto.DirectorId, proyecto.ResponsableId }
+                .Where(id => id.HasValue && id.Value != actorId)
+                .Select(id => id!.Value)
+                .Distinct()
+                .ToArray();
+
+        /// <summary>Deja en la bitácora quién salió y quién entró cuando cambia el director o el responsable.</summary>
+        private static async Task RegistrarCambioEquipoAsync(ApplicationDbContext context, Guid proyectoId, Guid actorId,
+            string rol, Guid? anterior, Guid? nuevo)
+        {
+            if (anterior == nuevo || actorId == Guid.Empty) return;
+            var nombres = await context.Usuarios
+                .Where(u => u.Id == anterior || u.Id == nuevo)
+                .ToDictionaryAsync(u => u.Id, u => u.Nombre);
+            string Nombre(Guid? id) => id.HasValue && nombres.TryGetValue(id.Value, out var n) ? n : "Sin asignar";
+
+            context.ProyectoObservaciones.Add(new ProyectoObservacion
+            {
+                ProyectoId    = proyectoId,
+                UsuarioId     = actorId,
+                Observacion   = $"Cambio de {rol}: {Nombre(anterior)} → {Nombre(nuevo)}.",
+                FechaRegistro = DateTime.UtcNow
+            });
+        }
+
+        /// <summary>Los cuatro documentos del paso "Auditoría y Cierre".</summary>
+        private static bool DocumentosDeCierreListos(Proyecto p) =>
+            p.DossierEntregado && p.LiquidacionTerminada && p.FacturacionCompletada && p.CierreTecnicoAprobado;
 
         private static string EstadoLegible(string? estado) => estado switch
         {
@@ -95,7 +142,7 @@ namespace RmsErp.Api.Mutations.Tracker
             "PENDIENTE_PRELIMINARES" => "Preliminares",
             "EN_EJECUCIÓN"           => "En ejecución",
             "FINALIZADO_PARCIAL"     => "Finalizado parcial",
-            "FINALIZADO_TOTAL"       => "Finalizado",
+            "FINALIZADO_TOTAL"       => "Finalizado Total",
             _                        => estado ?? "—"
         };
 
@@ -154,6 +201,7 @@ namespace RmsErp.Api.Mutations.Tracker
                 Nombre               = input.Nombre,
                 ClienteId            = resolvedClienteId,
                 SupervisorCliente    = input.SupervisorCliente,
+                DirectorId           = input.DirectorId,
                 ResponsableId        = input.ResponsableId,
                 ValorOC              = input.ValorOC,
                 FechaAsignacion      = input.FechaAsignacion ?? DateTime.UtcNow,
@@ -164,9 +212,74 @@ namespace RmsErp.Api.Mutations.Tracker
             context.Proyectos.Add(nuevoProyecto);
             await context.SaveChangesAsync();
 
-            await NotificarAsignacionAsync(nuevoProyecto, ProyectoAcceso.Contexto(http).usuarioId, notificaciones);
+            var actorId = ProyectoAcceso.Contexto(http).usuarioId;
+            await NotificarAsignacionAsync(nuevoProyecto, actorId, notificaciones);
+            await EnviarCorreoProyectoCreadoAsync(context, nuevoProyecto, actorId);
             return nuevoProyecto;
         }
+
+        /// <summary>
+        /// Único correo automático del Tracker (semana 53, punto 4.9): al crear el proyecto avisa a gerencia
+        /// (Director General y Gerente de Proyectos, permiso proyectos.gerente), al director y al responsable.
+        /// Es un solo mensaje para todos. Si falla, el proyecto queda creado igual.
+        /// </summary>
+        private static async Task EnviarCorreoProyectoCreadoAsync(ApplicationDbContext context, Proyecto proyecto, Guid actorId)
+        {
+            try
+            {
+                var destinatarios = (await context.Usuarios
+                        .Where(u => u.Estado == "ACTIVO" && (
+                            u.Id == proyecto.DirectorId || u.Id == proyecto.ResponsableId ||
+                            u.UsuarioPermisos.Any(up => up.Permiso.Slug == "proyectos.gerente")))
+                        .Select(u => u.Email)
+                        .ToListAsync())
+                    .Where(e => !string.IsNullOrWhiteSpace(e))
+                    .Select(e => e.Trim().ToLowerInvariant())
+                    .Distinct()
+                    .ToList();
+                if (destinatarios.Count == 0) return;
+
+                var nombres = await context.Usuarios
+                    .Where(u => u.Id == proyecto.DirectorId || u.Id == proyecto.ResponsableId || u.Id == actorId)
+                    .ToDictionaryAsync(u => u.Id, u => u.Nombre);
+                string Nombre(Guid? id) => id.HasValue && nombres.TryGetValue(id.Value, out var n) ? n : "Sin asignar";
+                var cliente = await context.Clientes.Where(c => c.Id == proyecto.ClienteId).Select(c => c.RazonSocial).FirstOrDefaultAsync();
+
+                var payload = new
+                {
+                    codigo            = proyecto.Codigo,
+                    nombre            = proyecto.Nombre,
+                    division          = EtiquetaDivision(proyecto.LineaNegocio),
+                    cliente           = cliente ?? "Sin cliente",
+                    supervisorCliente = proyecto.SupervisorCliente ?? "",
+                    director          = Nombre(proyecto.DirectorId),
+                    responsable       = Nombre(proyecto.ResponsableId),
+                    creadoPor         = Nombre(actorId),
+                    fechaAsignacion   = $"{proyecto.FechaAsignacion:dd/MM/yyyy}",
+                    enlace            = $"https://rmscolombia.com/proyectos/{proyecto.LineaNegocio}?proyecto={proyecto.Id}",
+                    destinatarios
+                };
+
+                using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                using var body = new StringContent(System.Text.Json.JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
+                using var resp = await httpClient.PostAsync("http://erp-n8n:5678/webhook/proyecto-creado", body);
+                Console.WriteLine(resp.IsSuccessStatusCode
+                    ? $"Correo de proyecto creado {proyecto.Codigo}: recibido por n8n para {destinatarios.Count} destinatario(s)"
+                    : $"n8n respondió {(int)resp.StatusCode} al crear {proyecto.Codigo} (¿flujo 'proyecto-creado' inactivo?)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"No se pudo enviar el correo de proyecto creado {proyecto.Codigo}: {ex.Message}");
+            }
+        }
+
+        private static string EtiquetaDivision(string linea) => linea switch
+        {
+            "civiles"            => "Construcción",
+            "energia"            => "Energía",
+            "telecomunicaciones" => "O&M Telecomunicaciones",
+            _                    => linea
+        };
 
         /// <summary>
         /// Actualiza únicamente el Nombre del proyecto, sin depender de la validez
@@ -180,7 +293,7 @@ namespace RmsErp.Api.Mutations.Tracker
             [Service] ApplicationDbContext context,
             [Service] IHttpContextAccessor http)
         {
-            // Seguridad: solo el responsable del proyecto o un gerente
+            // Seguridad: solo el director o el responsable del proyecto, o un gerente
             await ProyectoAcceso.ValidarProyectoAsync(context, http, id);
 
             if (string.IsNullOrWhiteSpace(nombre))
@@ -202,21 +315,26 @@ namespace RmsErp.Api.Mutations.Tracker
             [Service] IHttpContextAccessor http,
             [Service] NotificacionHelperService notificaciones)
         {
-            // Seguridad: solo el responsable del proyecto o un gerente
+            // Seguridad: solo el director o el responsable del proyecto, o un gerente
             await ProyectoAcceso.ValidarProyectoAsync(context, http, id);
-            await ProyectoAcceso.ValidarCambioResponsableAsync(context, http, id, input.ResponsableId);
 
             var proyecto = await context.Proyectos.FindAsync(id);
             if (proyecto == null) return null;
 
+            var directorNuevo = input.DirectorId.HasValue ? input.DirectorId.Value : proyecto.DirectorId;
+            ProyectoAcceso.ValidarCambioEquipo(http, proyecto, directorNuevo, input.ResponsableId);
+
             // Valores anteriores, para notificar solo si cambian
+            var directorAnterior    = proyecto.DirectorId;
             var responsableAnterior = proyecto.ResponsableId;
             var estadoAnterior      = proyecto.Estado;
+            var documentosAntes     = DocumentosDeCierreListos(proyecto);
 
             // ==========================================
             // 1. ACTUALIZACIÓN DE DATOS BÁSICOS
             // ==========================================
             proyecto.Nombre               = input.Nombre;
+            proyecto.DirectorId           = directorNuevo;
             proyecto.ResponsableId        = input.ResponsableId;
             proyecto.SupervisorCliente    = input.SupervisorCliente;
             proyecto.Contratista          = input.Contratista;
@@ -270,14 +388,24 @@ namespace RmsErp.Api.Mutations.Tracker
             // 3. MÁQUINA DE ESTADOS AUTOMÁTICA
             // ==========================================
 
+            // Completar los documentos ya no cierra el proyecto: el Finalizado Total es un paso aparte (punto 4.4).
+            // Un proyecto cerrado sigue cerrado al guardarlo (p. ej. para registrar la OC), salvo que se reabra.
+            var estabaCerrado    = estadoAnterior == "FINALIZADO_TOTAL";
+            var documentosListos = DocumentosDeCierreListos(proyecto);
+            var cierrePedido     = input.Cerrar.HasValue ? input.Cerrar.Value : null;
+            var cerrar           = cierrePedido ?? (estabaCerrado && documentosListos);
+            if (cerrar != estabaCerrado)
+                ProyectoAcceso.ValidarCierreTotal(http, directorAnterior);
+
             if (!string.IsNullOrEmpty(input.EstadoForzado) &&
                (input.EstadoForzado == "Cancelado" || input.EstadoForzado == "Incumplimiento"))
             {
                 proyecto.Estado = input.EstadoForzado;
             }
-            else if (proyecto.DossierEntregado && proyecto.LiquidacionTerminada &&
-                     proyecto.FacturacionCompletada && proyecto.CierreTecnicoAprobado)
+            else if (cerrar)
             {
+                if (!documentosListos)
+                    throw new GraphQLException("Auditoría fallida: Completa los cuatro documentos de Auditoría y Cierre antes de dar el Finalizado Total.");
                 proyecto.Estado = "FINALIZADO_TOTAL";
             }
             else if (proyecto.FechaFinalizacionActividades.HasValue)
@@ -294,7 +422,7 @@ namespace RmsErp.Api.Mutations.Tracker
                 var reqPendientes = await context.ProyectoRequisiciones
                     .AnyAsync(r => r.ProyectoId == id &&
                                    r.Estado != "CERRADA" &&
-                                   r.Estado != "Rechazado");
+                                   r.Estado != "Rechazado" && r.Estado != "Rechazada");
 
                 if (reqPendientes)
                     throw new GraphQLException("Candado Operativo: Hay Requisiciones que no han completado su ciclo. Deben estar en estado 'CERRADA' antes de registrar el fin de obra.");
@@ -356,7 +484,7 @@ namespace RmsErp.Api.Mutations.Tracker
                 var reqPendientes = await context.ProyectoRequisiciones
                     .AnyAsync(r => r.ProyectoId == id &&
                                    r.Estado != "CERRADA" &&
-                                   r.Estado != "Rechazada");
+                                   r.Estado != "Rechazado" && r.Estado != "Rechazada");
 
                 if (reqPendientes)
                     throw new GraphQLException("Candado Financiero: No puedes cerrar el proyecto porque hay Requisiciones que no han completado su ciclo completo.");
@@ -369,16 +497,38 @@ namespace RmsErp.Api.Mutations.Tracker
                     throw new GraphQLException("Candado Financiero: No puedes finalizar el proyecto porque hay Anticipos a contratistas esperando pago en WorldOffice.");
             }
 
+            var actorId = ProyectoAcceso.Contexto(http).usuarioId;
+            await RegistrarCambioEquipoAsync(context, proyecto.Id, actorId, "director", directorAnterior, proyecto.DirectorId);
+            await RegistrarCambioEquipoAsync(context, proyecto.Id, actorId, "responsable", responsableAnterior, proyecto.ResponsableId);
+
+            // El cierre definitivo y la reapertura quedan en la bitácora con su autor
+            var quedaCerrado = proyecto.Estado == "FINALIZADO_TOTAL";
+            if (quedaCerrado != estabaCerrado && actorId != Guid.Empty)
+                context.ProyectoObservaciones.Add(new ProyectoObservacion
+                {
+                    ProyectoId    = proyecto.Id,
+                    UsuarioId     = actorId,
+                    Observacion   = quedaCerrado ? "Proyecto cerrado: Finalizado Total." : $"Proyecto reabierto: pasó a {EstadoLegible(proyecto.Estado)}.",
+                    FechaRegistro = DateTime.UtcNow
+                });
             await context.SaveChangesAsync();
 
             // ── Notificaciones en la campana ──────────────────────────────
-            var actorId = ProyectoAcceso.Contexto(http).usuarioId;
-            if (proyecto.ResponsableId != responsableAnterior)
-                await NotificarAsignacionAsync(proyecto, actorId, notificaciones);
-            else if (proyecto.Estado != estadoAnterior && proyecto.ResponsableId.HasValue && proyecto.ResponsableId != actorId)
+            var cambioDirector    = proyecto.DirectorId != directorAnterior;
+            var cambioResponsable = proyecto.ResponsableId != responsableAnterior;
+            if (cambioDirector || cambioResponsable)
+                await NotificarAsignacionAsync(proyecto, actorId, notificaciones, cambioDirector, cambioResponsable);
+            if (proyecto.Estado != estadoAnterior)
                 await notificaciones.CrearSinRepetirAsync(
-                    new[] { proyecto.ResponsableId.Value }, TipoEstado,
+                    Equipo(proyecto, actorId), TipoEstado,
                     $"El proyecto {proyecto.Codigo} — {proyecto.Nombre} pasó a {EstadoLegible(proyecto.Estado)}.",
+                    proyecto.Id, TimeSpan.Zero);
+
+            // Con los documentos completos, al director le toca dar el Finalizado Total
+            if (documentosListos && !documentosAntes && !quedaCerrado && proyecto.DirectorId.HasValue && proyecto.DirectorId != actorId)
+                await notificaciones.CrearSinRepetirAsync(
+                    new[] { proyecto.DirectorId.Value }, TipoEstado,
+                    $"El proyecto {proyecto.Codigo} — {proyecto.Nombre} tiene completos los documentos de cierre. Falta dar el Finalizado Total.",
                     proyecto.Id, TimeSpan.Zero);
 
             // ── Detección automática de alertas críticas ──────────────────
@@ -419,29 +569,8 @@ namespace RmsErp.Api.Mutations.Tracker
 
                 if (!alertasCriticas.Any()) return;
 
-                // ── Datos adicionales ─────────────────────────────────────
-                var cliente = await context.Clientes
-                    .Where(c => c.Id == proyecto.ClienteId)
-                    .Select(c => c.RazonSocial)
-                    .FirstOrDefaultAsync() ?? "Sin cliente";
-
-                var responsable = proyecto.ResponsableId.HasValue
-                    ? await context.Usuarios
-                        .Where(u => u.Id == proyecto.ResponsableId)
-                        .Select(u => u.Nombre)
-                        .FirstOrDefaultAsync() ?? "Sin responsable"
-                    : "Sin responsable";
-
-                // ── Destinatarios dinámicos ───────────────────────────────
-
-                // 1. Usuarios con proyectos.gerente — reciben todas las alertas
-                var emailsGerentes = await context.UsuarioPermisos
-                    .Where(up => up.Permiso.Slug == "proyectos.gerente" &&
-                                 up.Usuario.Estado == "ACTIVO")
-                    .Select(up => up.Usuario.Email)
-                    .ToListAsync();
-
-                // 2. Usuarios con permiso de alerta de la división específica
+                // Sin correo automático (pedido por RMS, semana 53, hasta definir los KPI/SLA): llegaba uno por cada
+                // guardado. Queda el aviso en la campana; el correo solo sale con "Notificar gerencia".
                 var slugDivision = proyecto.LineaNegocio switch
                 {
                     "civiles"            => "proyectos.civiles.alertas",
@@ -450,39 +579,7 @@ namespace RmsErp.Api.Mutations.Tracker
                     _                    => null
                 };
 
-                var emailsDivision = new List<string>();
-                if (slugDivision != null)
-                {
-                    emailsDivision = await context.UsuarioPermisos
-                        .Where(up => up.Permiso.Slug == slugDivision &&
-                                     up.Usuario.Estado == "ACTIVO")
-                        .Select(up => up.Usuario.Email)
-                        .ToListAsync();
-                }
-
-                // 3. Deduplicar
-                var destinatarios = emailsGerentes
-                    .Union(emailsDivision)
-                    .Where(e => !string.IsNullOrEmpty(e))
-                    .Distinct()
-                    .ToList();
-
-                // 4. Nombre legible de la división
-                var divisionLabel = proyecto.LineaNegocio switch
-                {
-                    "civiles"            => "Construcción",
-                    "energia"            => "Energía",
-                    "telecomunicaciones" => "O&M Telecomunicaciones",
-                    _                    => proyecto.LineaNegocio
-                };
-
-                await NotificarAlertaCriticaN8n(
-                    proyecto.Codigo, proyecto.Nombre, proyecto.Estado,
-                    cliente, responsable, divisionLabel,
-                    alertasCriticas, destinatarios
-                );
-
-                // Campana: los mismos destinatarios del correo más el responsable.
+                // Campana: gerencia, encargados de alertas de la división, el director y el responsable.
                 // Se repite como máximo una vez al día mientras la alerta siga sin leer.
                 var slugsAlerta = slugDivision != null
                     ? new[] { "proyectos.gerente", slugDivision }
@@ -492,7 +589,7 @@ namespace RmsErp.Api.Mutations.Tracker
                     .Select(up => up.UsuarioId)
                     .Distinct()
                     .ToListAsync();
-                if (proyecto.ResponsableId.HasValue) idsAlerta.Add(proyecto.ResponsableId.Value);
+                idsAlerta.AddRange(Equipo(proyecto, actorId));
                 idsAlerta.Remove(actorId); // quien guardó ya ve la alerta en pantalla
 
                 await notificaciones.CrearSinRepetirAsync(
@@ -601,13 +698,7 @@ namespace RmsErp.Api.Mutations.Tracker
             var responsable = proyecto.ResponsableId.HasValue
                 ? await context.Usuarios.Where(u => u.Id == proyecto.ResponsableId).Select(u => u.Nombre).FirstOrDefaultAsync() ?? "Sin responsable"
                 : "Sin responsable";
-            var divisionLabel = proyecto.LineaNegocio switch
-            {
-                "civiles"            => "Construcción",
-                "energia"            => "Energía",
-                "telecomunicaciones" => "O&M Telecomunicaciones",
-                _                    => proyecto.LineaNegocio
-            };
+            var divisionLabel = EtiquetaDivision(proyecto.LineaNegocio);
             var correo = await NotificarAlertaCriticaN8n(
                 proyecto.Codigo, proyecto.Nombre, proyecto.Estado, cliente, responsable, divisionLabel,
                 textos.Prepend($"Alerta manual enviada por {actor}").ToList(),
@@ -623,7 +714,7 @@ namespace RmsErp.Api.Mutations.Tracker
             [Service] IHttpContextAccessor http,
             [Service] NotificacionHelperService notificaciones)
         {
-            // Seguridad: solo el responsable del proyecto o un gerente
+            // Seguridad: solo el director o el responsable del proyecto, o un gerente
             await ProyectoAcceso.ValidarProyectoAsync(context, http, input.ProyectoId);
 
             var proyecto = await context.Proyectos.FindAsync(input.ProyectoId);
@@ -644,14 +735,15 @@ namespace RmsErp.Api.Mutations.Tracker
             context.ProyectoObservaciones.Add(nuevaObs);
             await context.SaveChangesAsync();
 
-            // Campana: avisa al responsable cuando otra persona escribe en la bitácora
-            if (proyecto.ResponsableId.HasValue && proyecto.ResponsableId != autorId)
+            // Campana: avisa al director y al responsable cuando otra persona escribe en la bitácora
+            var equipo = Equipo(proyecto, autorId);
+            if (equipo.Length > 0)
             {
                 var autor = await context.Usuarios.Where(u => u.Id == autorId).Select(u => u.Nombre).FirstOrDefaultAsync() ?? "Alguien";
                 var texto = input.ObservacionTexto.Trim();
                 if (texto.Length > 120) texto = texto[..117] + "...";
                 await notificaciones.CrearSinRepetirAsync(
-                    new[] { proyecto.ResponsableId.Value }, TipoBitacora,
+                    equipo, TipoBitacora,
                     $"{autor} escribió en la bitácora de {proyecto.Codigo} — {proyecto.Nombre}: \"{texto}\"",
                     proyecto.Id, TimeSpan.Zero);
             }
@@ -679,7 +771,7 @@ namespace RmsErp.Api.Mutations.Tracker
             [Service] ApplicationDbContext context,
             [Service] IHttpContextAccessor http)
         {
-            // Seguridad: solo el responsable del proyecto o un gerente
+            // Seguridad: solo el director o el responsable del proyecto, o un gerente
             await ProyectoAcceso.ValidarProyectoAsync(context, http, id);
 
             var proyecto = await context.Proyectos.FindAsync(id);
@@ -702,7 +794,7 @@ namespace RmsErp.Api.Mutations.Tracker
             [Service] ApplicationDbContext context,
             [Service] IHttpContextAccessor http)
         {
-            // Seguridad: solo el responsable del proyecto o un gerente
+            // Seguridad: solo el director o el responsable del proyecto, o un gerente
             await ProyectoAcceso.ValidarProyectoAsync(context, http, id);
 
             var proyecto = await context.Proyectos.FindAsync(id);
@@ -728,7 +820,7 @@ namespace RmsErp.Api.Mutations.Tracker
             [Service] ApplicationDbContext context,
             [Service] IHttpContextAccessor http)
         {
-            // Seguridad: solo el responsable del proyecto o un gerente
+            // Seguridad: solo un gerente
             ProyectoAcceso.ValidarGerente(http);
 
             var proyecto = await context.Proyectos.FindAsync(id);

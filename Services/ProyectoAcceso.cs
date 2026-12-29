@@ -12,7 +12,7 @@ namespace RmsErp.Api.Services
     /// <summary>
     /// Visibilidad de proyectos en la API (antes solo se filtraba en Angular):
     ///  - proyectos.gerente  -> ve todos los proyectos
-    ///  - resto              -> solo los proyectos donde es el responsable
+    ///  - resto              -> solo los proyectos donde es el director o el responsable
     /// Aplica a proyectos y a sus subregistros (OT, requisiciones, anticipos, cortes, observaciones).
     /// </summary>
     public static class ProyectoAcceso
@@ -31,10 +31,10 @@ namespace RmsErp.Api.Services
         public static IQueryable<Proyecto> Visibles(IQueryable<Proyecto> q, IHttpContextAccessor http)
         {
             var (uid, verTodos) = Contexto(http);
-            return verTodos ? q : q.Where(p => p.ResponsableId == uid);
+            return verTodos ? q : q.Where(p => p.ResponsableId == uid || p.DirectorId == uid);
         }
             // =========================================================
-        // MODIFICACIONES: solo el responsable del proyecto o un gerente
+        // MODIFICACIONES: solo el director o el responsable del proyecto, o un gerente
         // =========================================================
         private static GraphQLException NoAutorizado(string detalle) =>
             new GraphQLException(ErrorBuilder.New()
@@ -42,18 +42,18 @@ namespace RmsErp.Api.Services
                 .SetCode("PROYECTO_NO_AUTORIZADO")
                 .Build());
 
-        /// <summary>Exige ser responsable del proyecto o tener proyectos.gerente.</summary>
+        /// <summary>Exige ser director o responsable del proyecto, o tener proyectos.gerente.</summary>
         public static async Task ValidarProyectoAsync(ApplicationDbContext ctx, IHttpContextAccessor http, Guid proyectoId)
         {
             var (uid, verTodos) = Contexto(http);
             if (verTodos) return;
             var proyecto = await ctx.Proyectos.AsNoTracking()
                 .Where(p => p.Id == proyectoId)
-                .Select(p => new { p.ResponsableId })
+                .Select(p => new { p.ResponsableId, p.DirectorId })
                 .FirstOrDefaultAsync();
             if (proyecto == null) return; // la mutation informa "no encontrado"
-            if (proyecto.ResponsableId != uid)
-                throw NoAutorizado("Solo el responsable del proyecto o un gerente pueden realizar esta acción.");
+            if (proyecto.ResponsableId != uid && proyecto.DirectorId != uid)
+                throw NoAutorizado("Solo el director o el responsable del proyecto o un gerente pueden realizar esta acción.");
         }
 
         public static async Task ValidarRequisicionAsync(ApplicationDbContext ctx, IHttpContextAccessor http, Guid id)
@@ -86,14 +86,29 @@ namespace RmsErp.Api.Services
             if (pid.HasValue) await ValidarProyectoAsync(ctx, http, pid.Value);
         }
 
-        /// <summary>Solo un gerente puede cambiar el responsable de un proyecto existente.</summary>
-        public static async Task ValidarCambioResponsableAsync(ApplicationDbContext ctx, IHttpContextAccessor http, Guid proyectoId, Guid? nuevoResponsableId)
+        /// <summary>
+        /// Cambios de equipo en un proyecto existente: el director solo lo cambia un gerente;
+        /// el responsable, un gerente o el director del proyecto.
+        /// </summary>
+        public static void ValidarCambioEquipo(IHttpContextAccessor http, Proyecto actual, Guid? nuevoDirectorId, Guid? nuevoResponsableId)
         {
-            var (_, verTodos) = Contexto(http);
+            var (uid, verTodos) = Contexto(http);
             if (verTodos) return;
-            var actual = await ctx.Proyectos.AsNoTracking().Where(p => p.Id == proyectoId).Select(p => p.ResponsableId).FirstOrDefaultAsync();
-            if (actual != nuevoResponsableId)
-                throw NoAutorizado("Solo un gerente puede cambiar el responsable del proyecto.");
+            if (actual.DirectorId != nuevoDirectorId)
+                throw NoAutorizado("Solo un gerente puede cambiar el director del proyecto.");
+            if (actual.ResponsableId != nuevoResponsableId && actual.DirectorId != uid)
+                throw NoAutorizado("Solo el director del proyecto o un gerente pueden cambiar el responsable.");
+        }
+
+        /// <summary>
+        /// Paso "Finalizado Total" (semana 53, punto 4.4): el cierre definitivo y la reapertura
+        /// son de gerencia o del director del proyecto, no del responsable.
+        /// </summary>
+        public static void ValidarCierreTotal(IHttpContextAccessor http, Guid? directorId)
+        {
+            var (uid, verTodos) = Contexto(http);
+            if (!verTodos && (!directorId.HasValue || directorId != uid))
+                throw NoAutorizado("Solo gerencia o el director del proyecto pueden dar o revertir el Finalizado Total.");
         }
 
         /// <summary>Acciones reservadas a gerencia (p. ej. eliminar definitivamente).</summary>

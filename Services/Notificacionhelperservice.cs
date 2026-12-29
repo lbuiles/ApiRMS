@@ -128,7 +128,9 @@ namespace RmsErp.Api.Services
                     TituloPush(tipo),
                     n.Mensaje,
                     $"/panel?notificacion={n.Id}",
-                    entidadId.HasValue ? $"{tipo}-{entidadId}" : null));
+                    // Cada alerta crítica se muestra aparte; las demás reemplazan a la anterior del mismo proyecto o tarea
+                    tipo == "proy_alerta" ? $"{tipo}-{n.Id}" : entidadId.HasValue ? $"{tipo}-{entidadId}" : null,
+                    Urgente: tipo is "proy_alerta" or "prueba"));
         }
 
         private static string TituloPush(string tipo) => tipo switch

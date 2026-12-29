@@ -22,7 +22,7 @@ namespace RmsErp.Api.Queries.Tracker
         [UseSorting]
         public IQueryable<Proyecto> GetProyectos([Service] ApplicationDbContext context, [Service] IHttpContextAccessor http)
         {
-            // Seguridad: sin proyectos.gerente solo se devuelven los proyectos donde el usuario es responsable
+            // Seguridad: sin proyectos.gerente solo se devuelven los proyectos donde el usuario es director o responsable
             return ProyectoAcceso.Visibles(context.Proyectos, http);
         }
 
@@ -34,7 +34,7 @@ namespace RmsErp.Api.Queries.Tracker
         {
             var (uid, verTodos) = ProyectoAcceso.Contexto(http);
             return context.ProyectoObservaciones
-                .Where(o => verTodos || (o.Proyecto != null && o.Proyecto.ResponsableId == uid))
+                .Where(o => verTodos || (o.Proyecto != null && (o.Proyecto.ResponsableId == uid || o.Proyecto.DirectorId == uid)))
                 .OrderByDescending(o => o.FechaRegistro);
         }
 

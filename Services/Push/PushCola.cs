@@ -4,8 +4,11 @@ using RmsErp.Api.Data;
 
 namespace RmsErp.Api.Services.Push
 {
-    /// <summary>Un aviso push para un usuario (se envía a todos sus dispositivos suscritos).</summary>
-    public record PushMensaje(Guid UsuarioId, string Titulo, string Cuerpo, string Url, string? Etiqueta = null);
+    /// <summary>
+    /// Un aviso push para un usuario (se envía a todos sus dispositivos suscritos).
+    /// Urgente: el celular lo muestra de inmediato aunque esté bloqueado o ahorrando batería.
+    /// </summary>
+    public record PushMensaje(Guid UsuarioId, string Titulo, string Cuerpo, string Url, string? Etiqueta = null, bool Urgente = false);
 
     /// <summary>
     /// Cola en memoria: las mutaciones encolan y responden de inmediato; PushWorker envía en segundo plano.
@@ -46,7 +49,11 @@ namespace RmsErp.Api.Services.Push
                     using var scope = _scopes.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                     var suscripciones = await db.PushSuscripciones.Where(s => s.UsuarioId == m.UsuarioId).ToListAsync(ct);
-                    if (suscripciones.Count == 0) continue;
+                    if (suscripciones.Count == 0)
+                    {
+                        _log.LogInformation("Push '{Titulo}' a {Usuario}: sin dispositivos activos.", m.Titulo, m.UsuarioId);
+                        continue;
+                    }
 
                     // Formato que entiende el service worker de Angular (ngsw): abre/enfoca el ERP en la URL al tocarla
                     var contenido = new
@@ -58,6 +65,8 @@ namespace RmsErp.Api.Services.Push
                             icon  = "/icons/icon-192.png",
                             badge = "/icons/icon-192.png",
                             tag   = m.Etiqueta,
+                            // Un aviso que reemplaza a otro con la misma etiqueta vuelve a sonar (exige etiqueta)
+                            renotify = m.Etiqueta != null,
                             lang  = "es-CO",
                             data  = new { onActionClick = new { @default = new { operation = "navigateLastFocusedOrOpen", url = m.Url } } }
                         }
@@ -65,9 +74,10 @@ namespace RmsErp.Api.Services.Push
 
                     foreach (var s in suscripciones)
                     {
-                        var r = await _emisor.EnviarAsync(s.Endpoint, s.P256dh, s.Auth, contenido, ct);
+                        var r = await _emisor.EnviarAsync(s.Endpoint, s.P256dh, s.Auth, contenido, m.Urgente, ct);
                         if (r == ResultadoPush.SuscripcionVencida) db.PushSuscripciones.Remove(s);
                         else if (r == ResultadoPush.Enviado) s.FechaUltimoEnvio = DateTime.UtcNow;
+                        _log.LogInformation("Push '{Titulo}' a {Usuario} en {Dispositivo}: {Resultado}.", m.Titulo, m.UsuarioId, s.Dispositivo, r);
                     }
                     await db.SaveChangesAsync(ct);
                 }

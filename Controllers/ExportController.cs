@@ -33,6 +33,7 @@ namespace RmsErp.Api.Controllers
         {
             var proyectosQuery = _context.Proyectos
                 .Include(p => p.Cliente)
+                .Include(p => p.Director)
                 .Include(p => p.Responsable)
                 .Include(p => p.EjecutorInterno)
                 .Include(p => p.ArchivadoPor)
@@ -83,7 +84,7 @@ namespace RmsErp.Api.Controllers
             var wsProy = wb.Worksheets.Add("Proyectos");
             string[] hProy = {
                 "Código", "Nombre", "Línea de Negocio", "Cliente", "NIT Cliente", "Estado",
-                "Responsable", "Ejecutor Interno", "Supervisor Cliente", "Contratista",
+                "Director de Proyectos", "Responsable", "Ejecutor Interno", "Supervisor Cliente", "Contratista",
                 "Fecha Asignación", "Fecha Respuesta Cliente", "Fecha Solicitud Permisos",
                 "Fecha Visita Técnica", "Fecha Envío Permiso", "Fecha Aprobación Permisos",
                 "Fecha Envío Presupuesto", "Fecha Aprobación Presupuesto", "Fecha Inicio Actividades",
@@ -105,6 +106,7 @@ namespace RmsErp.Api.Controllers
                 wsProy.Cell(row, c++).Value = p.Cliente?.RazonSocial ?? "";
                 wsProy.Cell(row, c++).Value = p.Cliente?.Nit ?? "";
                 wsProy.Cell(row, c++).Value = p.Estado;
+                wsProy.Cell(row, c++).Value = p.Director?.Nombre ?? "";
                 wsProy.Cell(row, c++).Value = p.Responsable?.Nombre ?? "";
                 wsProy.Cell(row, c++).Value = p.EjecutorInterno?.Nombre ?? "";
                 wsProy.Cell(row, c++).Value = p.SupervisorCliente ?? "";
