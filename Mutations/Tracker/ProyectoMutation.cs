@@ -205,9 +205,74 @@ namespace RmsErp.Api.Mutations.Tracker
             context.Proyectos.Add(nuevoProyecto);
             await context.SaveChangesAsync();
 
-            await NotificarAsignacionAsync(nuevoProyecto, ProyectoAcceso.Contexto(http).usuarioId, notificaciones);
+            var actorId = ProyectoAcceso.Contexto(http).usuarioId;
+            await NotificarAsignacionAsync(nuevoProyecto, actorId, notificaciones);
+            await EnviarCorreoProyectoCreadoAsync(context, nuevoProyecto, actorId);
             return nuevoProyecto;
         }
+
+        /// <summary>
+        /// Único correo automático del Tracker (semana 53, punto 4.9): al crear el proyecto avisa a gerencia
+        /// (Director General y Gerente de Proyectos, permiso proyectos.gerente), al director y al responsable.
+        /// Es un solo mensaje para todos. Si falla, el proyecto queda creado igual.
+        /// </summary>
+        private static async Task EnviarCorreoProyectoCreadoAsync(ApplicationDbContext context, Proyecto proyecto, Guid actorId)
+        {
+            try
+            {
+                var destinatarios = (await context.Usuarios
+                        .Where(u => u.Estado == "ACTIVO" && (
+                            u.Id == proyecto.DirectorId || u.Id == proyecto.ResponsableId ||
+                            u.UsuarioPermisos.Any(up => up.Permiso.Slug == "proyectos.gerente")))
+                        .Select(u => u.Email)
+                        .ToListAsync())
+                    .Where(e => !string.IsNullOrWhiteSpace(e))
+                    .Select(e => e.Trim().ToLowerInvariant())
+                    .Distinct()
+                    .ToList();
+                if (destinatarios.Count == 0) return;
+
+                var nombres = await context.Usuarios
+                    .Where(u => u.Id == proyecto.DirectorId || u.Id == proyecto.ResponsableId || u.Id == actorId)
+                    .ToDictionaryAsync(u => u.Id, u => u.Nombre);
+                string Nombre(Guid? id) => id.HasValue && nombres.TryGetValue(id.Value, out var n) ? n : "Sin asignar";
+                var cliente = await context.Clientes.Where(c => c.Id == proyecto.ClienteId).Select(c => c.RazonSocial).FirstOrDefaultAsync();
+
+                var payload = new
+                {
+                    codigo            = proyecto.Codigo,
+                    nombre            = proyecto.Nombre,
+                    division          = EtiquetaDivision(proyecto.LineaNegocio),
+                    cliente           = cliente ?? "Sin cliente",
+                    supervisorCliente = proyecto.SupervisorCliente ?? "",
+                    director          = Nombre(proyecto.DirectorId),
+                    responsable       = Nombre(proyecto.ResponsableId),
+                    creadoPor         = Nombre(actorId),
+                    fechaAsignacion   = $"{proyecto.FechaAsignacion:dd/MM/yyyy}",
+                    enlace            = $"https://rmscolombia.com/proyectos/{proyecto.LineaNegocio}?proyecto={proyecto.Id}",
+                    destinatarios
+                };
+
+                using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                using var body = new StringContent(System.Text.Json.JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
+                using var resp = await httpClient.PostAsync("http://erp-n8n:5678/webhook/proyecto-creado", body);
+                Console.WriteLine(resp.IsSuccessStatusCode
+                    ? $"Correo de proyecto creado {proyecto.Codigo}: recibido por n8n para {destinatarios.Count} destinatario(s)"
+                    : $"n8n respondió {(int)resp.StatusCode} al crear {proyecto.Codigo} (¿flujo 'proyecto-creado' inactivo?)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"No se pudo enviar el correo de proyecto creado {proyecto.Codigo}: {ex.Message}");
+            }
+        }
+
+        private static string EtiquetaDivision(string linea) => linea switch
+        {
+            "civiles"            => "Construcción",
+            "energia"            => "Energía",
+            "telecomunicaciones" => "O&M Telecomunicaciones",
+            _                    => linea
+        };
 
         /// <summary>
         /// Actualiza únicamente el Nombre del proyecto, sin depender de la validez
@@ -597,13 +662,7 @@ namespace RmsErp.Api.Mutations.Tracker
             var responsable = proyecto.ResponsableId.HasValue
                 ? await context.Usuarios.Where(u => u.Id == proyecto.ResponsableId).Select(u => u.Nombre).FirstOrDefaultAsync() ?? "Sin responsable"
                 : "Sin responsable";
-            var divisionLabel = proyecto.LineaNegocio switch
-            {
-                "civiles"            => "Construcción",
-                "energia"            => "Energía",
-                "telecomunicaciones" => "O&M Telecomunicaciones",
-                _                    => proyecto.LineaNegocio
-            };
+            var divisionLabel = EtiquetaDivision(proyecto.LineaNegocio);
             var correo = await NotificarAlertaCriticaN8n(
                 proyecto.Codigo, proyecto.Nombre, proyecto.Estado, cliente, responsable, divisionLabel,
                 textos.Prepend($"Alerta manual enviada por {actor}").ToList(),
