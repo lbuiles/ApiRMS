@@ -34,7 +34,7 @@ namespace RmsErp.Api.Services.Push
             _log = log;
         }
 
-        public async Task<ResultadoPush> EnviarAsync(string endpoint, string p256dh, string auth, object contenido, CancellationToken ct = default)
+        public async Task<ResultadoPush> EnviarAsync(string endpoint, string p256dh, string auth, object contenido, bool urgente, CancellationToken ct = default)
         {
             if (!_op.Configurado) return ResultadoPush.Error;
             try
@@ -45,7 +45,7 @@ namespace RmsErp.Api.Services.Push
                 req.Content.Headers.ContentType = new("application/octet-stream");
                 req.Content.Headers.ContentEncoding.Add("aes128gcm");
                 req.Headers.Add("TTL", "86400");          // el servicio la guarda hasta 1 día si el equipo está apagado
-                req.Headers.Add("Urgency", "normal");
+                req.Headers.Add("Urgency", urgente ? "high" : "normal");   // "normal" se puede demorar para ahorrar batería
                 req.Headers.TryAddWithoutValidation("Authorization", $"vapid t={FirmaVapid(endpoint)}, k={_op.PublicKey}");
 
                 using var resp = await _http.SendAsync(req, ct);
