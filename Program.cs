@@ -152,6 +152,9 @@ builder.Services.AddControllers();
 // --- NUEVO: Registrar NotificacionHelperService ---
 builder.Services.AddScoped<NotificacionHelperService>();
 
+// --- Descarga de la foto de perfil de Google (guardarMiFoto) ---
+RmsErp.Api.Mutations.Sistema.PerfilMutation.RegistrarCliente(builder.Services);
+
 // --- Notificaciones push (Web Push con llaves VAPID; sin llaves queda desactivado) ---
 var pushOpciones = builder.Configuration.GetSection("Push").Get<RmsErp.Api.Services.Push.PushOpciones>()
                    ?? new RmsErp.Api.Services.Push.PushOpciones();
