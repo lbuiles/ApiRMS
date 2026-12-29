@@ -419,29 +419,8 @@ namespace RmsErp.Api.Mutations.Tracker
 
                 if (!alertasCriticas.Any()) return;
 
-                // ── Datos adicionales ─────────────────────────────────────
-                var cliente = await context.Clientes
-                    .Where(c => c.Id == proyecto.ClienteId)
-                    .Select(c => c.RazonSocial)
-                    .FirstOrDefaultAsync() ?? "Sin cliente";
-
-                var responsable = proyecto.ResponsableId.HasValue
-                    ? await context.Usuarios
-                        .Where(u => u.Id == proyecto.ResponsableId)
-                        .Select(u => u.Nombre)
-                        .FirstOrDefaultAsync() ?? "Sin responsable"
-                    : "Sin responsable";
-
-                // ── Destinatarios dinámicos ───────────────────────────────
-
-                // 1. Usuarios con proyectos.gerente — reciben todas las alertas
-                var emailsGerentes = await context.UsuarioPermisos
-                    .Where(up => up.Permiso.Slug == "proyectos.gerente" &&
-                                 up.Usuario.Estado == "ACTIVO")
-                    .Select(up => up.Usuario.Email)
-                    .ToListAsync();
-
-                // 2. Usuarios con permiso de alerta de la división específica
+                // Sin correo automático (pedido por RMS, semana 53, hasta definir los KPI/SLA): llegaba uno por cada
+                // guardado. Queda el aviso en la campana; el correo solo sale con "Notificar gerencia".
                 var slugDivision = proyecto.LineaNegocio switch
                 {
                     "civiles"            => "proyectos.civiles.alertas",
@@ -450,39 +429,7 @@ namespace RmsErp.Api.Mutations.Tracker
                     _                    => null
                 };
 
-                var emailsDivision = new List<string>();
-                if (slugDivision != null)
-                {
-                    emailsDivision = await context.UsuarioPermisos
-                        .Where(up => up.Permiso.Slug == slugDivision &&
-                                     up.Usuario.Estado == "ACTIVO")
-                        .Select(up => up.Usuario.Email)
-                        .ToListAsync();
-                }
-
-                // 3. Deduplicar
-                var destinatarios = emailsGerentes
-                    .Union(emailsDivision)
-                    .Where(e => !string.IsNullOrEmpty(e))
-                    .Distinct()
-                    .ToList();
-
-                // 4. Nombre legible de la división
-                var divisionLabel = proyecto.LineaNegocio switch
-                {
-                    "civiles"            => "Construcción",
-                    "energia"            => "Energía",
-                    "telecomunicaciones" => "O&M Telecomunicaciones",
-                    _                    => proyecto.LineaNegocio
-                };
-
-                await NotificarAlertaCriticaN8n(
-                    proyecto.Codigo, proyecto.Nombre, proyecto.Estado,
-                    cliente, responsable, divisionLabel,
-                    alertasCriticas, destinatarios
-                );
-
-                // Campana: los mismos destinatarios del correo más el responsable.
+                // Campana: gerencia, encargados de alertas de la división y el responsable.
                 // Se repite como máximo una vez al día mientras la alerta siga sin leer.
                 var slugsAlerta = slugDivision != null
                     ? new[] { "proyectos.gerente", slugDivision }
