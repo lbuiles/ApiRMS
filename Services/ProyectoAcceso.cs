@@ -100,6 +100,17 @@ namespace RmsErp.Api.Services
                 throw NoAutorizado("Solo el director del proyecto o un gerente pueden cambiar el responsable.");
         }
 
+        /// <summary>
+        /// Paso "Finalizado Total" (semana 53, punto 4.4): el cierre definitivo y la reapertura
+        /// son de gerencia o del director del proyecto, no del responsable.
+        /// </summary>
+        public static void ValidarCierreTotal(IHttpContextAccessor http, Guid? directorId)
+        {
+            var (uid, verTodos) = Contexto(http);
+            if (!verTodos && (!directorId.HasValue || directorId != uid))
+                throw NoAutorizado("Solo gerencia o el director del proyecto pueden dar o revertir el Finalizado Total.");
+        }
+
         /// <summary>Acciones reservadas a gerencia (p. ej. eliminar definitivamente).</summary>
         public static void ValidarGerente(IHttpContextAccessor http)
         {

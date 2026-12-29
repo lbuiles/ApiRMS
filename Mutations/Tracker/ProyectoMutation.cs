@@ -62,7 +62,10 @@ namespace RmsErp.Api.Mutations.Tracker
         string? EstadoForzado,
 
         // Opcional: si el front no lo envía (versión anterior en caché), el director no se toca
-        Optional<Guid?> DirectorId
+        Optional<Guid?> DirectorId,
+
+        // true = Finalizado Total, false = reabrir. Si no se envía, el proyecto queda como estaba
+        Optional<bool?> Cerrar
     );
 
     public record AlertaGerenciaResultado(int Notificados, bool CorreoEnviado);
@@ -129,13 +132,17 @@ namespace RmsErp.Api.Mutations.Tracker
             });
         }
 
+        /// <summary>Los cuatro documentos del paso "Auditoría y Cierre".</summary>
+        private static bool DocumentosDeCierreListos(Proyecto p) =>
+            p.DossierEntregado && p.LiquidacionTerminada && p.FacturacionCompletada && p.CierreTecnicoAprobado;
+
         private static string EstadoLegible(string? estado) => estado switch
         {
             "PENDIENTE"              => "Pendiente",
             "PENDIENTE_PRELIMINARES" => "Preliminares",
             "EN_EJECUCIÓN"           => "En ejecución",
             "FINALIZADO_PARCIAL"     => "Finalizado parcial",
-            "FINALIZADO_TOTAL"       => "Finalizado",
+            "FINALIZADO_TOTAL"       => "Finalizado Total",
             _                        => estado ?? "—"
         };
 
@@ -321,6 +328,7 @@ namespace RmsErp.Api.Mutations.Tracker
             var directorAnterior    = proyecto.DirectorId;
             var responsableAnterior = proyecto.ResponsableId;
             var estadoAnterior      = proyecto.Estado;
+            var documentosAntes     = DocumentosDeCierreListos(proyecto);
 
             // ==========================================
             // 1. ACTUALIZACIÓN DE DATOS BÁSICOS
@@ -380,14 +388,24 @@ namespace RmsErp.Api.Mutations.Tracker
             // 3. MÁQUINA DE ESTADOS AUTOMÁTICA
             // ==========================================
 
+            // Completar los documentos ya no cierra el proyecto: el Finalizado Total es un paso aparte (punto 4.4).
+            // Un proyecto cerrado sigue cerrado al guardarlo (p. ej. para registrar la OC), salvo que se reabra.
+            var estabaCerrado    = estadoAnterior == "FINALIZADO_TOTAL";
+            var documentosListos = DocumentosDeCierreListos(proyecto);
+            var cierrePedido     = input.Cerrar.HasValue ? input.Cerrar.Value : null;
+            var cerrar           = cierrePedido ?? (estabaCerrado && documentosListos);
+            if (cerrar != estabaCerrado)
+                ProyectoAcceso.ValidarCierreTotal(http, directorAnterior);
+
             if (!string.IsNullOrEmpty(input.EstadoForzado) &&
                (input.EstadoForzado == "Cancelado" || input.EstadoForzado == "Incumplimiento"))
             {
                 proyecto.Estado = input.EstadoForzado;
             }
-            else if (proyecto.DossierEntregado && proyecto.LiquidacionTerminada &&
-                     proyecto.FacturacionCompletada && proyecto.CierreTecnicoAprobado)
+            else if (cerrar)
             {
+                if (!documentosListos)
+                    throw new GraphQLException("Auditoría fallida: Completa los cuatro documentos de Auditoría y Cierre antes de dar el Finalizado Total.");
                 proyecto.Estado = "FINALIZADO_TOTAL";
             }
             else if (proyecto.FechaFinalizacionActividades.HasValue)
@@ -404,7 +422,7 @@ namespace RmsErp.Api.Mutations.Tracker
                 var reqPendientes = await context.ProyectoRequisiciones
                     .AnyAsync(r => r.ProyectoId == id &&
                                    r.Estado != "CERRADA" &&
-                                   r.Estado != "Rechazado");
+                                   r.Estado != "Rechazado" && r.Estado != "Rechazada");
 
                 if (reqPendientes)
                     throw new GraphQLException("Candado Operativo: Hay Requisiciones que no han completado su ciclo. Deben estar en estado 'CERRADA' antes de registrar el fin de obra.");
@@ -466,7 +484,7 @@ namespace RmsErp.Api.Mutations.Tracker
                 var reqPendientes = await context.ProyectoRequisiciones
                     .AnyAsync(r => r.ProyectoId == id &&
                                    r.Estado != "CERRADA" &&
-                                   r.Estado != "Rechazada");
+                                   r.Estado != "Rechazado" && r.Estado != "Rechazada");
 
                 if (reqPendientes)
                     throw new GraphQLException("Candado Financiero: No puedes cerrar el proyecto porque hay Requisiciones que no han completado su ciclo completo.");
@@ -482,6 +500,17 @@ namespace RmsErp.Api.Mutations.Tracker
             var actorId = ProyectoAcceso.Contexto(http).usuarioId;
             await RegistrarCambioEquipoAsync(context, proyecto.Id, actorId, "director", directorAnterior, proyecto.DirectorId);
             await RegistrarCambioEquipoAsync(context, proyecto.Id, actorId, "responsable", responsableAnterior, proyecto.ResponsableId);
+
+            // El cierre definitivo y la reapertura quedan en la bitácora con su autor
+            var quedaCerrado = proyecto.Estado == "FINALIZADO_TOTAL";
+            if (quedaCerrado != estabaCerrado && actorId != Guid.Empty)
+                context.ProyectoObservaciones.Add(new ProyectoObservacion
+                {
+                    ProyectoId    = proyecto.Id,
+                    UsuarioId     = actorId,
+                    Observacion   = quedaCerrado ? "Proyecto cerrado: Finalizado Total." : $"Proyecto reabierto: pasó a {EstadoLegible(proyecto.Estado)}.",
+                    FechaRegistro = DateTime.UtcNow
+                });
             await context.SaveChangesAsync();
 
             // ── Notificaciones en la campana ──────────────────────────────
@@ -493,6 +522,13 @@ namespace RmsErp.Api.Mutations.Tracker
                 await notificaciones.CrearSinRepetirAsync(
                     Equipo(proyecto, actorId), TipoEstado,
                     $"El proyecto {proyecto.Codigo} — {proyecto.Nombre} pasó a {EstadoLegible(proyecto.Estado)}.",
+                    proyecto.Id, TimeSpan.Zero);
+
+            // Con los documentos completos, al director le toca dar el Finalizado Total
+            if (documentosListos && !documentosAntes && !quedaCerrado && proyecto.DirectorId.HasValue && proyecto.DirectorId != actorId)
+                await notificaciones.CrearSinRepetirAsync(
+                    new[] { proyecto.DirectorId.Value }, TipoEstado,
+                    $"El proyecto {proyecto.Codigo} — {proyecto.Nombre} tiene completos los documentos de cierre. Falta dar el Finalizado Total.",
                     proyecto.Id, TimeSpan.Zero);
 
             // ── Detección automática de alertas críticas ──────────────────
