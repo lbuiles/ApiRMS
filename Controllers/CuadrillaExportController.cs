@@ -73,8 +73,50 @@ namespace RmsErp.Api.Controllers
             return File(ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", nombre);
         }
 
+        /// <summary>
+        /// Historial completo del módulo, sin límite de fechas: actividades con quién las creó y cambió,
+        /// KPI mes a mes, compensatorios, historial de cambios y configuración.
+        /// Exige programar (ver a todos) y KPI, porque incluye la información de todos los técnicos.
+        /// </summary>
+        [HttpGet("historial")]
+        public async Task<IActionResult> Historial()
+        {
+            if (!Guid.TryParse(User.FindFirst("rms_user_id")?.Value, out var usuarioId)) return Forbid();
+            if (!User.HasClaim("permission", "proyectos.cuadrillas.programar") || !User.HasClaim("permission", "proyectos.cuadrillas.kpi"))
+                return Forbid();
+
+            var datos = new CuadrillaHistorialDatos
+            {
+                Actividades = await _db.CuadrillasActividades.AsNoTracking()
+                    .Include(a => a.Tecnico).Include(a => a.Cuadrilla).Include(a => a.Proyecto)
+                    .OrderBy(a => a.Fecha).ThenBy(a => a.Tecnico!.Nombre).ThenBy(a => a.HoraInicio).ToListAsync(),
+                Cambios = await _db.CuadrillasActividadHistorial.AsNoTracking().ToListAsync(),
+                DiasMarcados = await _db.CuadrillasDiasImproductivos.AsNoTracking().ToListAsync(),
+                Cuadrillas = await _db.Cuadrillas.AsNoTracking().Include(c => c.Miembros).ToListAsync(),
+                Compensatorios = await _db.CuadrillasCompensatorios.AsNoTracking().ToListAsync(),
+                Horas = await _db.CuadrillasConfigHoras.AsNoTracking().ToListAsync(),
+                Festivos = await _db.CuadrillasFestivos.AsNoTracking().ToListAsync(),
+                Parametros = await _db.CuadrillasParametros.AsNoTracking().ToListAsync(),
+                Nombres = await _db.Usuarios.AsNoTracking().ToDictionaryAsync(u => u.Id, u => u.Nombre)
+            };
+            datos.GeneradoPor = datos.Nombres.TryGetValue(usuarioId, out var nombre) ? nombre : string.Empty;
+
+            // Un cálculo por mes calendario, desde el primer registro hasta el mes en curso
+            var fechas = datos.Actividades.Select(a => a.Fecha).Concat(datos.DiasMarcados.Select(x => x.Fecha)).ToList();
+            var hoy = CuadrillaReglas.HoyColombia();
+            if (fechas.Count > 0)
+                for (var mes = new DateTime(fechas.Min().Year, fechas.Min().Month, 1); mes <= hoy; mes = mes.AddMonths(1))
+                    datos.KpiPorMes.Add(await _kpi.CalcularAsync(mes, mes.AddMonths(1).AddDays(-1), null, null, null));
+
+            using var wb = CuadrillaHistorialExcel.Construir(datos);
+            using var ms = new MemoryStream();
+            wb.SaveAs(ms);
+            return File(ms.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"cuadrillas_historial_{hoy:yyyyMMdd}.xlsx");
+        }
+
         // ---------------------------------------------------------
-        private static void HojaActividades(IXLWorksheet ws, List<CuadrillaActividad> lista)
+        /// <param name="nombre">Si se indica, agrega las columnas de cierre y de registro (historial completo).</param>
+        internal static void HojaActividades(IXLWorksheet ws, List<CuadrillaActividad> lista, Func<Guid?, string>? nombre = null)
         {
             var enc = new[]
             {
@@ -82,6 +124,8 @@ namespace RmsErp.Api.Controllers
                 "Inicio", "Fin", "H. planeadas", "H. reales", "Prioridad", "Estado", "Planificación",
                 "Supervisor", "Novedad", "Detalle bloqueo", "Siguiente acción", "Observaciones"
             };
+            if (nombre != null)
+                enc = enc.Concat(new[] { "Fecha de cierre", "Creada por", "Creada el", "Actualizada por", "Actualizada el", "Id de la actividad" }).ToArray();
             Encabezado(ws, 1, enc);
 
             var r = 2;
@@ -95,6 +139,18 @@ namespace RmsErp.Api.Controllers
                     a.Estado, a.EstadoPlanificacion, a.SupervisorNombre, a.TipoNovedad, a.DetalleBloqueo,
                     a.SiguienteAccion, a.Observaciones
                 };
+                if (nombre != null)
+                {
+                    valores = valores.Concat(new object?[]
+                    {
+                        a.FechaCierre?.Date, nombre(a.CreadoPorId), CuadrillaHistorialExcel.HoraColombia(a.FechaCreacion),
+                        nombre(a.ActualizadoPorId), a.FechaActualizacion.HasValue ? CuadrillaHistorialExcel.HoraColombia(a.FechaActualizacion.Value) : null,
+                        a.Id.ToString()
+                    }).ToArray();
+                    ws.Cell(r, 21).Style.DateFormat.Format = "yyyy-mm-dd";
+                    ws.Cell(r, 23).Style.DateFormat.Format = "yyyy-mm-dd hh:mm";
+                    ws.Cell(r, 25).Style.DateFormat.Format = "yyyy-mm-dd hh:mm";
+                }
                 for (var c = 0; c < valores.Length; c++) Poner(ws, r, c + 1, valores[c]);
                 ws.Cell(r, 1).Style.DateFormat.Format = "yyyy-mm-dd";
                 r++;
@@ -173,7 +229,7 @@ namespace RmsErp.Api.Controllers
         }
 
         // ---------------------------------------------------------
-        private static void Encabezado(IXLWorksheet ws, int fila, string[] titulos)
+        internal static void Encabezado(IXLWorksheet ws, int fila, string[] titulos)
         {
             for (var c = 0; c < titulos.Length; c++)
             {
@@ -185,7 +241,7 @@ namespace RmsErp.Api.Controllers
             }
         }
 
-        private static void Poner(IXLWorksheet ws, int fila, int col, object? valor)
+        internal static void Poner(IXLWorksheet ws, int fila, int col, object? valor)
         {
             var cell = ws.Cell(fila, col);
             switch (valor)
